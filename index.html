@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Constellation Dive</title>
+<style>
+  /* ---------- Look and feel ---------- */
+  :root {
+    --sky: #070b1f;
+    --ink: #e9ecff;
+    --gold: #ffd98a;
+    --teal: #6fe3d0;
+    --rose: #ff7d8f;
+    --dim: #8b93c4;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--sky); color: var(--ink);
+    font-family: Georgia, "Times New Roman", serif;
+  }
+  body { display: flex; flex-direction: column; }
+  header {
+    display: flex; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; font-size: 1rem;
+  }
+  header b { color: var(--gold); font-variant-numeric: tabular-nums; }
+  main { position: relative; flex: 1; min-height: 0; }
+  canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    cursor: crosshair; touch-action: manipulation;
+  }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; gap: 14px;
+    background: rgba(7, 11, 31, 0.86);
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { margin: 0; font-size: clamp(1.8rem, 6vw, 3rem); color: var(--gold); font-weight: normal; }
+  #overlay p { margin: 0; max-width: 34rem; line-height: 1.5; color: var(--ink); }
+  button {
+    font: inherit; font-size: 1.05rem; padding: 10px 22px; cursor: pointer;
+    color: var(--sky); background: var(--gold); border: 0; border-radius: 6px;
+  }
+  button:hover { background: #ffe8b5; }
+  button:focus-visible { outline: 3px solid var(--teal); outline-offset: 3px; }
+  #hintBtn {
+    background: transparent; color: var(--teal); border: 1px solid var(--teal);
+    padding: 6px 14px; font-size: .95rem;
+  }
+  #hintBtn:hover { background: rgba(111, 227, 208, .12); }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header>
+  <span>Level <b id="hudLevel">1</b></span>
+  <span>Score <b id="hudScore">0</b></span>
+  <span>Time <b id="hudTime">--</b></span>
+  <button id="hintBtn" type="button">Hint (H, -10)</button>
+</header>
+
+<main>
+  <canvas id="sky" aria-label="Night sky. Click the stars in the order of the constellation."></canvas>
+  <div id="overlay">
+    <h1 id="ovTitle"></h1>
+    <p id="ovText"></p>
+    <button id="ovBtn" type="button"></button>
+  </div>
+</main>
+
+<script>
+/* =====================================================================
+   CONSTELLATION DIVE
+   A memory game for the Celestial Dive stargazing event.
+   1. A constellation is shown for a few seconds. Memorise its shape.
+   2. The lines vanish and fake stars appear. Click the real stars in order.
+   3. Wrong click = lose 3 seconds. Finish before time runs out.
+   ===================================================================== */
+
+// ---------- 1. LEVEL DATA ----------
+// Star positions are fractions of the screen (0 to 1), so any screen size works.
+// Stars are listed IN THE ORDER the player must click them.
+// Shapes are simplified for gameplay, not exact star maps.
+const LEVELS = [
+  { name: "Cassiopeia",
+    points: [[.15,.55],[.32,.30],[.50,.52],[.68,.28],[.85,.48]] },
+  { name: "Orion (simplified)",
+    points: [[.34,.15],[.42,.50],[.50,.46],[.58,.42],[.66,.14]] },
+  { name: "The Big Dipper", closed: true,   // closed = last star links back to star 4
+    points: [[.10,.28],[.24,.36],[.37,.44],[.50,.52],[.72,.50],[.76,.72],[.54,.70]] },
+  { name: "Scorpius (simplified)",
+    points: [[.18,.20],[.25,.34],[.35,.42],[.46,.50],[.55,.62],[.66,.72],[.78,.70],[.84,.56]] }
+];
+
+// ---------- 2. SETUP ----------
+const canvas = document.getElementById('sky');
+const ctx = canvas.getContext('2d');
+const hudLevel = document.getElementById('hudLevel');
+const hudScore = document.getElementById('hudScore');
+const hudTime  = document.getElementById('hudTime');
+const overlay  = document.getElementById('overlay');
+const ovTitle  = document.getElementById('ovTitle');
+const ovText   = document.getElementById('ovText');
+const ovBtn    = document.getElementById('ovBtn');
+
+let W = 0, H = 0;                 // canvas size in pixels
+let state = 'menu';               // menu | preview | play | levelDone | gameOver | won
+let levelIndex = 0, score = 0;
+let timeLeft = 0, previewLeft = 0, hintLeft = 0;
+let stars = [];                   // every star on screen (real + fake)
+let chain = [];                   // only the real stars, in the correct order
+let nextIndex = 0;                // which real star the player must click next
+let flashes = [];                 // red rings that appear on wrong clicks
+let onContinue = null;            // what the overlay button does
+
+// Faint background stars, just for atmosphere
+const backdrop = Array.from({ length: 140 }, () => ({
+  x: Math.random(), y: Math.random(),
+  r: Math.random() * 1.2 + 0.3, tw: Math.random() * 6.28
+}));
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = r.width * dpr;
+  canvas.height = r.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  W = r.width; H = r.height;
+}
+window.addEventListener('resize', resize);
+
+// Convert a star's 0-1 position into real pixel position
+function pos(s) {
+  const pad = 40;
+  return { x: pad + s.nx * (W - 2 * pad), y: pad + s.ny * (H - 2 * pad) };
+}
+
+// ---------- 3. STARTING A LEVEL ----------
+function startLevel() {
+  const lv = LEVELS[levelIndex];
+  stars = []; chain = []; flashes = [];
+  nextIndex = 0; hintLeft = 0;
+
+  // Real stars
+  lv.points.forEach(([nx, ny], i) => {
+    const s = { nx, ny, order: i, found: false };
+    stars.push(s); chain.push(s);
+  });
+
+  // Fake stars (decoys): more of them on later levels, never too close to others
+  const decoyCount = 4 + levelIndex * 2;
+  let tries = 0;
+  while (stars.length < lv.points.length + decoyCount && tries < 500) {
+    tries++;
+    const nx = Math.random(), ny = Math.random();
+    const tooClose = stars.some(s => Math.hypot(s.nx - nx, s.ny - ny) < 0.1);
+    if (!tooClose) stars.push({ nx, ny, order: -1, found: false });
+  }
+
+  timeLeft = 15 + lv.points.length * 3;      // more stars = more time
+  previewLeft = 2.5 + lv.points.length * 0.4;
+  state = 'preview';
+  overlay.classList.add('hidden');
+  updateHud();
+}
+
+// ---------- 4. PLAYER INPUT ----------
+canvas.addEventListener('pointerdown', (e) => {
+  if (state !== 'play') return;
+  const r = canvas.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+
+  // Find the closest star within 28 pixels of the click
+  let hit = null, best = 28;
+  for (const s of stars) {
+    const p = pos(s);
+    const d = Math.hypot(p.x - mx, p.y - my);
+    if (d < best && !s.found) { best = d; hit = s; }
+  }
+  if (!hit) return;
+
+  if (hit.order === nextIndex) {            // correct star
+    hit.found = true;
+    nextIndex++;
+    score += 10;
+    if (nextIndex === chain.length) finishLevel();
+  } else {                                  // wrong star: time penalty
+    timeLeft -= 3;
+    const p = pos(hit);
+    flashes.push({ x: p.x, y: p.y, life: 0.6 });
+  }
+  updateHud();
+});
+
+function useHint() {
+  if (state !== 'play') return;
+  hintLeft = 1.2;                           // show the shape briefly
+  score = Math.max(0, score - 10);
+  updateHud();
+}
+document.getElementById('hintBtn').addEventListener('click', useHint);
+window.addEventListener('keydown', (e) => { if (e.key === 'h' || e.key === 'H') useHint(); });
+
+// ---------- 5. WIN / LOSE ----------
+function finishLevel() {
+  const bonus = Math.ceil(timeLeft) * 2;    // faster = bigger bonus
+  score += bonus;
+  updateHud();
+  if (levelIndex === LEVELS.length - 1) {
+    state = 'won';
+    const best = saveBest(score);
+    showOverlay("You completed the sky!",
+      "Final score: " + score + ". Best score on this device: " + best + ".",
+      "Play again", restartGame);
+  } else {
+    state = 'levelDone';
+    showOverlay(LEVELS[levelIndex].name + " complete",
+      "Time bonus: +" + bonus + ". Score: " + score + ".",
+      "Next constellation", () => { levelIndex++; startLevel(); });
+  }
+}
+
+function gameOver() {
+  state = 'gameOver';
+  const best = saveBest(score);
+  showOverlay("The stars faded",
+    "You ran out of time on " + LEVELS[levelIndex].name + ". Score: " + score + ". Best: " + best + ".",
+    "Try again", restartGame);
+}
+
+function restartGame() { levelIndex = 0; score = 0; startLevel(); }
+
+// Best score is kept in the browser. try/catch in case storage is blocked.
+function saveBest(s) {
+  try {
+    const old = Number(localStorage.getItem('constellationDiveBest') || 0);
+    const best = Math.max(old, s);
+    localStorage.setItem('constellationDiveBest', best);
+    return best;
+  } catch (err) { return s; }
+}
+
+function showOverlay(title, text, btnText, action) {
+  ovTitle.textContent = title;
+  ovText.textContent = text;
+  ovBtn.textContent = btnText;
+  onContinue = action;
+  overlay.classList.remove('hidden');
+  ovBtn.focus();
+}
+ovBtn.addEventListener('click', () => { if (onContinue) onContinue(); });
+
+function updateHud() {
+  hudLevel.textContent = (levelIndex + 1) + "/" + LEVELS.length;
+  hudScore.textContent = score;
+  hudTime.textContent = state === 'play' ? Math.max(0, timeLeft).toFixed(1) + "s"
+                      : state === 'preview' ? "Memorise" : "--";
+}
+
+// ---------- 6. DRAWING ----------
+function drawLines(color, width, showAll) {
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round';
+  const lv = LEVELS[levelIndex];
+  const link = (a, b) => {
+    const pa = pos(chain[a]), pb = pos(chain[b]);
+    ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+  };
+  for (let i = 0; i < chain.length - 1; i++) {
+    // during play only draw a line once its second star has been found
+    if (showAll || chain[i + 1].found) link(i, i + 1);
+  }
+  if (lv.closed && (showAll || chain[chain.length - 1].found)) link(chain.length - 1, 3);
+}
+
+function drawStar(s, glow, color) {
+  const p = pos(s);
+  if (glow) {
+    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, 22);
+    g.addColorStop(0, color); g.addColorStop(1, 'rgba(255,217,138,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, 22, 0, 6.283); ctx.fill();
+  }
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(p.x, p.y, glow ? 6 : 5, 0, 6.283); ctx.fill();
+}
+
+function draw(t) {
+  ctx.fillStyle = '#070b1f';
+  ctx.fillRect(0, 0, W, H);
+
+  // twinkling backdrop
+  for (const b of backdrop) {
+    ctx.fillStyle = 'rgba(233,236,255,' + (0.35 + 0.3 * Math.sin(t / 900 + b.tw)) + ')';
+    ctx.beginPath(); ctx.arc(b.x * W, b.y * H, b.r, 0, 6.283); ctx.fill();
+  }
+  if (state === 'menu') return;
+
+  // preview: show the full shape; hint: show it faintly
+  if (state === 'preview') drawLines('#6fe3d0', 2.5, true);
+  else if (hintLeft > 0)   drawLines('rgba(111,227,208,0.55)', 2, true);
+
+  // lines the player has drawn so far
+  if (state === 'play' || state === 'levelDone' || state === 'won') drawLines('#ffd98a', 3, false);
+
+  // stars
+  for (const s of stars) {
+    if (state === 'preview') {
+      if (s.order >= 0) drawStar(s, true, '#6fe3d0');   // only real stars in preview
+    } else {
+      s.found ? drawStar(s, true, '#ffd98a') : drawStar(s, false, '#e9ecff');
+    }
+  }
+
+  // red rings on wrong clicks
+  for (const f of flashes) {
+    ctx.strokeStyle = 'rgba(255,125,143,' + (f.life / 0.6) + ')';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 26 - f.life * 14, 0, 6.283); ctx.stroke();
+  }
+
+  // constellation name while memorising
+  if (state === 'preview') {
+    ctx.fillStyle = '#e9ecff'; ctx.font = '22px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText(LEVELS[levelIndex].name, W / 2, 30);
+  }
+}
+
+// ---------- 7. GAME LOOP (runs about 60 times per second) ----------
+let last = 0;
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+
+  if (state === 'preview') {
+    previewLeft -= dt;
+    if (previewLeft <= 0) { state = 'play'; }
+    updateHud();
+  } else if (state === 'play') {
+    timeLeft -= dt;
+    hintLeft = Math.max(0, hintLeft - dt);
+    if (timeLeft <= 0) { timeLeft = 0; gameOver(); }
+    updateHud();
+  }
+  flashes.forEach(f => f.life -= dt);
+  flashes = flashes.filter(f => f.life > 0);
+
+  draw(now);
+  requestAnimationFrame(loop);
+}
+
+// ---------- 8. START ----------
+resize();
+showOverlay("Constellation Dive",
+  "A constellation glows for a few seconds. Memorise its shape. Then the lines vanish and fake stars appear. " +
+  "Click the real stars in order (tap on phones). A wrong click costs 3 seconds. Press H for a hint (-10 points).",
+  "Start diving", restartGame);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
