@@ -37,9 +37,6 @@ Known limitations
 Constellation shapes are simplified and not astronomically accurate.
 No sound.
 Fake stars are placed randomly, so a level can occasionally feel easier or harder than another run.
-Best score is stored only in the current browser.
-Screenshots
-![Gameplay screenshot](screenshot.png)
 Credits
 All code and visuals are original, with no external images, audio, libraries or assets. Fonts are the browser's built-in system fonts.
 Constellation names come from the real constellations used in stargazing.
